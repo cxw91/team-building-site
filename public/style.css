@@ -2652,6 +2652,74 @@ html.no-spotlight .pick::after { display: none !important; }
   gap: 8px 6px;
 }
 
+/* 采购登记完成确认：已确认用绿色，与「已购」同一档，深浅主题都走 --ok 令牌 */
+.tag.ok {
+  background: var(--ok-bg);
+  border-color: color-mix(in srgb, var(--ok) 38%, transparent);
+  color: var(--ok);
+}
+
+/* 确认区：本家按钮 + 说明，窄屏自然换行 */
+.confirm-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 10px;
+}
+
+/* 「我家采购已登记完成」与「撤销我家确认」宽度差约 40px；手机窄屏下会改变换行，
+   把确认卡片和下方采购明细一起推着抖。固定下限（最长文案 + padding + 边框 + 左侧转圈位）
+   让确认 / 撤销切换与转圈显隐时按钮盒尺寸都恒定，原地改文字也不会重排。 */
+.confirm-action .confirm-btn {
+  position: relative;
+  min-width: 178px;
+}
+
+/* 转圈节点常驻 DOM、固定尺寸，只切 is-loading 控制显隐与旋转，绝不替换按钮内容。
+   currentColor 自动适配深浅主题；绝对定位不占布局，点击前后文字与按钮盒均不移动。 */
+.confirm-btn .confirm-spinner {
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  width: 13px;
+  height: 13px;
+  margin-top: -6.5px;
+  border-radius: 50%;
+  border: 1.8px solid currentColor;
+  border-top-color: transparent;
+  opacity: 0;
+  pointer-events: none;
+}
+.confirm-btn.is-loading .confirm-spinner {
+  opacity: 1;
+  animation: spin 0.62s linear infinite;
+}
+.confirm-btn.is-loading {
+  cursor: progress;
+}
+
+/* 结算门禁：未全体确认时替代转账建议的说明块 */
+.confirm-gate {
+  padding: 16px 18px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+.confirm-gate .gate-title {
+  font-weight: 700;
+  color: var(--text);
+  margin-bottom: 6px;
+}
+.confirm-gate .gate-desc {
+  color: var(--brand-ink);
+  margin-bottom: 4px;
+}
+.confirm-gate .gate-hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .mine {
   font-size: 11.5px;
   font-weight: 600;

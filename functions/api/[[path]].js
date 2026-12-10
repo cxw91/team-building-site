@@ -197,6 +197,14 @@ async function ensureSchema(env) {
     try {
       await env.DB.prepare("ALTER TABLE projects ADD COLUMN split_mode TEXT NOT NULL DEFAULT 'family'").run();
     } catch {}
+    // 采购登记确认版升级：每家一条「我家采购已登记完成」的确认记录，幂等补建
+    try {
+      await env.DB
+        .prepare(
+          "CREATE TABLE IF NOT EXISTS purchase_confirmations (project_id INTEGER NOT NULL, family_id INTEGER NOT NULL, confirmed_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (project_id, family_id))"
+        )
+        .run();
+    } catch {}
     const c = await env.DB.prepare("SELECT COUNT(*) AS c FROM passcodes").first();
     if ((!c || !c.c) && String(env.PASSCODE || "").trim()) {
       await env.DB
@@ -363,6 +371,8 @@ export async function onRequest(context) {
         return await handleShoppingItems(env, method, id, request, projectId);
       case "purchases":
         return await handlePurchases(env, method, id, request, projectId);
+      case "purchase-confirmations":
+        return await handlePurchaseConfirmations(env, method, id, request, projectId);
       case "settlement":
         if (method !== "GET") return err("不支持的方法", 405);
         return json({ ok: true, data: await computeSettlement(env, projectId) });
@@ -1113,6 +1123,16 @@ async function syncShopItemStatus(env, projectId, itemId) {
   return { id: item.id, status: "待购", claimed_family_id: null };
 }
 
+// 采购记录变动后，只把「改动家庭」的确认清掉，其他家庭的确认保留。
+// 与前端口径一致：账目变了，动过账的那家要重新确认，没动过的不用。
+async function resetPurchaseConfirmation(env, projectId, familyId) {
+  if (!familyId) return;
+  await env.DB
+    .prepare("DELETE FROM purchase_confirmations WHERE project_id = ? AND family_id = ?")
+    .bind(projectId, familyId)
+    .run();
+}
+
 async function handlePurchases(env, method, id, request, projectId) {
   if (method === "GET") {
     const rows = await env.DB.prepare("SELECT * FROM purchases WHERE project_id = ? ORDER BY id DESC").bind(projectId).all();
@@ -1159,6 +1179,8 @@ async function handlePurchases(env, method, id, request, projectId) {
       // 状态统一由采购记录派生（此刻这笔记录已经存在，因此必定是「已购」）
       await syncShopItemStatus(env, projectId, linked.id);
     }
+    // 账目变了：登记家庭之前点过的「登记完成」作废，需重新确认
+    await resetPurchaseConfirmation(env, projectId, familyId);
     await addLog(env, projectId, {
       familyId: myFamily,
       action: "登记采购",
@@ -1188,6 +1210,8 @@ async function handlePurchases(env, method, id, request, projectId) {
       .prepare("UPDATE purchases SET amount = ? WHERE id = ? AND project_id = ?")
       .bind(amount, id, projectId)
       .run();
+    // 金额确实变了才重置（相同金额在上面的早退分支已直接返回）
+    await resetPurchaseConfirmation(env, projectId, myFamily);
     await addLog(env, projectId, {
       familyId: myFamily,
       action: "修改采购金额",
@@ -1206,6 +1230,8 @@ async function handlePurchases(env, method, id, request, projectId) {
     if (!myFamily) return err("请先选择你所属的家庭", 403);
     if (Number(old.family_id) !== Number(myFamily)) return err("只能删除自家登记的采购记录，其他家庭只能查看", 403);
     await env.DB.prepare("DELETE FROM purchases WHERE id = ? AND project_id = ?").bind(id, projectId).run();
+    // 删自家的记录同样让自家的确认作废
+    await resetPurchaseConfirmation(env, projectId, old.family_id);
     // 删掉这笔记录后，按「还有没有采购记录指向该项」重新派生清单状态：
     // 还剩别的记录就仍是「已购」，一笔都不剩就回到「待购 + 没人接任务」。
     // 删除采购记录属普通更正操作，不需要管理权限密码。
@@ -1241,6 +1267,65 @@ function allocCents(poolCents, weights) {
     .sort((a, b) => b.frac - a.frac || a.i - b.i);
   for (let k = 0; rest > 0; k++, rest--) out[order[k % n].i] += 1;
   return out;
+}
+
+// ---------- 采购登记完成确认 ----------
+// 每家只能确认 / 撤销「自家」的登记完成状态。身份一律取 X-Family-Id，
+// 请求体里即便塞了别人的 family_id 也会被拒绝，前端隐藏入口只是体验，不是安全边界。
+// 读进度不需要身份（进项目本来就要选家庭，这里只是让聚合取数更稳）；写必须带身份。
+async function handlePurchaseConfirmations(env, method, id, request, projectId) {
+  if (method === "GET") {
+    const rows = await env.DB
+      .prepare("SELECT family_id, confirmed_at FROM purchase_confirmations WHERE project_id = ? ORDER BY family_id")
+      .bind(projectId)
+      .all();
+    return json({ ok: true, data: rows.results || [] });
+  }
+  const myFamily = actorFamilyId(request);
+  if (!myFamily) return err("请先选择你所属的家庭", 403);
+  const belong = await env.DB
+    .prepare("SELECT id, name FROM families WHERE id = ? AND project_id = ?")
+    .bind(myFamily, projectId)
+    .first();
+  if (!belong) return err("所选家庭不属于当前项目", 400);
+  // 带 id 的写请求不支持：确认状态按「当前家庭」定位，不接受指定家庭绕过身份校验
+  if (id) return err("不支持的方法", 405);
+  if (method === "POST") {
+    let body = null;
+    try { body = await readJson(request); } catch {}
+    if (body && body.family_id !== undefined && toId(body.family_id) !== myFamily) {
+      return err("只能确认自己家庭的登记完成状态", 403);
+    }
+    await env.DB
+      .prepare(
+        "INSERT OR REPLACE INTO purchase_confirmations (project_id, family_id, confirmed_at) VALUES (?, ?, datetime('now'))"
+      )
+      .bind(projectId, myFamily)
+      .run();
+    await addLog(env, projectId, {
+      familyId: myFamily,
+      action: "确认采购登记完成",
+      targetType: "purchase_confirmation",
+      targetId: myFamily,
+      detail: belong.name,
+    });
+    return json({ ok: true });
+  }
+  if (method === "DELETE") {
+    await env.DB
+      .prepare("DELETE FROM purchase_confirmations WHERE project_id = ? AND family_id = ?")
+      .bind(projectId, myFamily)
+      .run();
+    await addLog(env, projectId, {
+      familyId: myFamily,
+      action: "撤销采购登记确认",
+      targetType: "purchase_confirmation",
+      targetId: myFamily,
+      detail: belong.name,
+    });
+    return json({ ok: true });
+  }
+  return err("不支持的方法", 405);
 }
 
 async function computeSettlement(env, projectId) {
@@ -1432,13 +1517,15 @@ async function handleLogs(env, request, projectId) {
 // 只有 tab=all 与 tab=logs 才拉日志：概览并不展示日志，为它预热会让每次刷新都白传最多 200 条。
 // 日志页自己有 tab=logs，切过去时按 tabAt 防抖重新取一次，缓存行为不受影响。
 const PAGE_DATASETS = {
-  all: ["project", "families", "overview", "settlement", "logs", "carry-items", "shopping-items", "purchases"],
+  all: ["project", "families", "overview", "settlement", "logs", "carry-items", "shopping-items", "purchases", "purchase-confirmations"],
   overview: ["overview", "settlement", "shopping-items"],
   members: ["families"],
   carry: ["carry-items"],
   shopping: ["shopping-items"],
-  purchases: ["purchases", "shopping-items", "overview"],
-  settlement: ["settlement"],
+  // 采购登记确认与采购清单、概览一起取：登记 / 删除后本页即时显示确认状态变化
+  purchases: ["purchases", "shopping-items", "overview", "families", "purchase-confirmations"],
+  // 结算页要门禁转账建议：确认状态 + 家庭名单（用于列出未确认家庭）必须随 settlement 一同返回
+  settlement: ["settlement", "families", "purchase-confirmations"],
   logs: ["logs"],
 };
 
@@ -1460,6 +1547,8 @@ async function readDataset(env, name, projectId, proj) {
       return readShoppingItems(env, projectId);
     case "purchases":
       return (await env.DB.prepare("SELECT * FROM purchases WHERE project_id = ? ORDER BY id DESC").bind(projectId).all()).results || [];
+    case "purchase-confirmations":
+      return (await env.DB.prepare("SELECT family_id, confirmed_at FROM purchase_confirmations WHERE project_id = ? ORDER BY family_id").bind(projectId).all()).results || [];
     default:
       return null;
   }

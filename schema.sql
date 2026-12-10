@@ -30,6 +30,10 @@
 --   ALTER TABLE projects ADD COLUMN split_mode TEXT NOT NULL DEFAULT 'family';
 --   UPDATE families SET member_count = (SELECT COUNT(*) FROM members m WHERE m.family_id = families.id);
 
+-- 从「家庭人数 + 分摊方式版」升级到「采购登记确认版」：不必重建，执行以下一行即可
+-- （后端首次运行也会自动补建，见 functions/api/[[path]].js 的 ensureSchema）：
+--   CREATE TABLE IF NOT EXISTS purchase_confirmations (project_id INTEGER NOT NULL, family_id INTEGER NOT NULL, confirmed_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (project_id, family_id));
+
 -- 口令（租户）：一个口令对应一份独立的项目数据；登录某口令只能看到它名下的项目。
 -- 口令的新增 / 修改 / 删除需要管理权限密码（ADMIN_PASSCODE），在登录页即可操作。
 CREATE TABLE IF NOT EXISTS passcodes (
@@ -121,6 +125,16 @@ CREATE TABLE IF NOT EXISTS purchases (
   note         TEXT NOT NULL DEFAULT '',
   purchased_at TEXT NOT NULL DEFAULT (datetime('now')),
   created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 采购登记完成确认（每家确认自家；全体确认后结算页才给转账建议）
+-- 主键 = 项目 + 家庭：一个家庭在一个项目里只有一条确认记录；撤销即删除该行。
+-- 采购记录增删改时，只重置改动家庭那一条，其他家庭的确认保留。
+CREATE TABLE IF NOT EXISTS purchase_confirmations (
+  project_id   INTEGER NOT NULL,
+  family_id    INTEGER NOT NULL,
+  confirmed_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (project_id, family_id)
 );
 
 -- 操作流水日志（记到家庭粒度）

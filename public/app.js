@@ -39,7 +39,7 @@ let useLegacyFetch = false;        // 聚合端点不可用（如前后端版本
 // 否则用户改个筛选条件也会被误判成数据变化而白重画一次。
 const POLL_STATE_KEYS = [
   "families", "overview", "settlement", "logsList",
-  "carryItems", "shoppingList", "shopItems", "purchases",
+  "carryItems", "shoppingList", "shopItems", "purchases", "purchaseConfirmations",
 ];
 const MODAL_TIGHT_H = 480;   // 软键盘弹出后弹窗切「贴顶 + 内部滚动」的高度阈值
 const FOCUSOUT_DELAY = 150;  // 候选框 focusout 延迟收起
@@ -122,6 +122,7 @@ editingProject: null, // 正在改名的项目 id
   carryItems: [],       // 携带物品页缓存（同上）
   shoppingList: [],     // 采购清单页缓存（同上）
   purchases: [],        // 采购记录页缓存（同上）
+  purchaseConfirmations: [], // 采购登记完成确认：[{ family_id, confirmed_at }]，结算页门禁用
   // 采购清单筛选：只存内存。切页签保持，切项目 / 退出登录 / 刷新页面时复位，
   // 免得带着上一个项目的条件进入新项目却看到空列表。
   shopFilter: { status: "all", claim: "all", family: "all", q: "" },
@@ -472,6 +473,7 @@ function applyPageData(d) {
     state.shopItems = d["shopping-items"];
   }
   if (Array.isArray(d.purchases)) state.purchases = d.purchases;
+  if (Array.isArray(d["purchase-confirmations"])) state.purchaseConfirmations = d["purchase-confirmations"];
 }
 
 // 聚合端点不可用时的逐页回退：数据集名 → 原单接口路径，与后端 PAGE_DATASETS 一一对应。
@@ -481,8 +483,8 @@ const LEGACY_DATASETS = {
   members: [["families", "/families"]],
   carry: [["carry-items", "/carry-items"]],
   shopping: [["shopping-items", "/shopping-items"]],
-  purchases: [["purchases", "/purchases"], ["shopping-items", "/shopping-items"], ["overview", "/overview"]],
-  settlement: [["settlement", "/settlement"]],
+  purchases: [["purchases", "/purchases"], ["shopping-items", "/shopping-items"], ["overview", "/overview"], ["families", "/families"], ["purchase-confirmations", "/purchase-confirmations"]],
+  settlement: [["settlement", "/settlement"], ["families", "/families"], ["purchase-confirmations", "/purchase-confirmations"]],
   logs: [["logs", "/logs?since=0"]],
 };
 
@@ -1202,6 +1204,7 @@ function resetTabCache() {
   state.carryItems = [];
   state.shoppingList = [];
   state.purchases = [];
+  state.purchaseConfirmations = [];
   state.shopItems = [];
   resetShopFilter();
   resetPurFilter();
@@ -3421,6 +3424,83 @@ function famSummaryHtml(perFamily) {
     .join("")}</div>`;
 }
 
+// ---------- 采购登记完成确认 ----------
+// 每家只能用当前家庭身份确认自家，服务端强制校验；这里只按缓存展示状态。
+// 结算页门禁读的是同一份 purchaseConfirmations，走 30 秒版本探针同步。
+function purchaseConfirmState() {
+  const ids = new Set((state.purchaseConfirmations || []).map((c) => Number(c.family_id)));
+  const families = state.families || [];
+  const pending = families.filter((f) => !ids.has(Number(f.id)));
+  const mineConfirmed = ids.has(Number(state.familyId));
+  return {
+    ids,
+    families,
+    pending,
+    mineConfirmed,
+    allConfirmed: families.length > 0 && pending.length === 0,
+  };
+}
+
+function purchaseConfirmHtml() {
+  const st = purchaseConfirmState();
+  const done = st.families.length - st.pending.length;
+  const tags = st.families.length
+    ? st.families
+        .map((f) => {
+          const on = st.ids.has(Number(f.id));
+          // data-fid / .confirm-state 供原地更新定位：状态切换只改 class 与文字，不换节点
+          return `<span class="tag${on ? " ok" : " off"}" data-fid="${f.id}">${esc(f.name)} · <span class="confirm-state">${on ? "已确认" : "待确认"}</span></span>`;
+        })
+        .join("")
+    : '<span class="hint">还没有家庭</span>';
+  const action = !state.familyId
+    ? '<span class="hint">请先选择你所属的家庭</span>'
+    : `<button type="button" class="ghost shrink confirm-btn" data-action="toggle-purchase-confirm"${isReadonly() ? " disabled" : ""}
+         title="${st.mineConfirmed ? "撤销我家已登记完成的确认" : "确认我家采购已登记完成"}"><span class="confirm-spinner" aria-hidden="true"></span><span class="confirm-btn-label">${st.mineConfirmed ? "撤销我家确认" : "我家采购已登记完成"}</span></button>`;
+  return `<div class="section-head">
+      <span class="title">登记完成确认</span><span class="hint">已确认 ${done} / ${st.families.length} 家</span>
+    </div>
+    <div class="fam-summary">${tags}</div>
+    <div class="confirm-action">${action}<span class="hint">全体家庭确认后，结算页才给出转账建议</span></div>`;
+}
+
+// 原地同步确认区：只改文字与状态 class，不重建任何节点。
+// 手机端整块 innerHTML 重建会让卡片连同下方明细一起抖（按钮文案宽度也会变），
+// 这里把「确认 / 撤销」两种文案都塞进同一个固定宽度的按钮，盒尺寸全程不变。
+function renderPurchaseConfirmPanel() {
+  const box = $("#pur-confirm-panel");
+  if (!box) return false;
+  const st = purchaseConfirmState();
+
+  const count = box.querySelector(".section-head .hint");
+  if (count) count.textContent = `已确认 ${st.families.length - st.pending.length} / ${st.families.length} 家`;
+
+  box.querySelectorAll(".fam-summary .tag[data-fid]").forEach((tag) => {
+    const on = st.ids.has(Number(tag.dataset.fid));
+    tag.classList.toggle("ok", on);
+    tag.classList.toggle("off", !on);
+    const label = tag.querySelector(".confirm-state");
+    if (label) label.textContent = on ? "已确认" : "待确认";
+  });
+
+  const btn = box.querySelector('[data-action="toggle-purchase-confirm"]');
+  if (btn) {
+    // 操作在途时 btnEl.disabled 由事件处理持有，这里只同步文案 / title，不碰禁用态与转圈 class。
+    // 只改 label 的 textContent，不能写 btn.textContent —— 那会抹掉内置的 confirm-spinner 节点。
+    const label = btn.querySelector(".confirm-btn-label");
+    if (label) label.textContent = st.mineConfirmed ? "撤销我家确认" : "我家采购已登记完成";
+    btn.title = st.mineConfirmed ? "撤销我家已登记完成的确认" : "确认我家采购已登记完成";
+  }
+  if (isReadonly()) disableEditControlsIn(box);
+  return true;
+}
+function clearLocalPurchaseConfirmation(familyId) {
+  state.purchaseConfirmations = (state.purchaseConfirmations || []).filter(
+    (c) => Number(c.family_id) !== Number(familyId)
+  );
+  renderPurchaseConfirmPanel();
+}
+
 // 只重画采购记录页内容（用缓存数据），供纯前端切换调用
 function paintPurchases() {
   const list = state.purchases || [];
@@ -3457,6 +3537,7 @@ $("#content").innerHTML = `
       <div class="section-head"><span class="title">各家采购金额</span></div>
       <div id="pur-summary">${budgetProgressHtml(spent, budget)}<div style="margin-top:10px">${famSummaryHtml(perFamily)}</div></div>
     </div>
+    <div class="section" id="pur-confirm-panel">${purchaseConfirmHtml()}</div>
     <div class="section">
       <div class="section-head"><span class="title">采购明细</span><span class="hint" id="pur-count">${list.length} 笔</span></div>
       ${purFilterBarHtml()}
@@ -3528,6 +3609,8 @@ function applyPurchaseAdded(rec) {
     summary.innerHTML =
       budgetProgressHtml(spent, budget) + `<div style="margin-top:10px">${famSummaryHtml(perFamily)}</div>`;
   }
+  // 后端登记时会清掉本家庭的确认，本地同步一份（只重画确认区，不动明细列表）
+  clearLocalPurchaseConfirmation(rec.family_id);
   return true;
 }
 
@@ -3540,6 +3623,22 @@ function paintSettlement() {
   const s = state.settlement || {};
   const detail = s.detail || [];
   const transfers = s.transfers || [];
+  // 结算门禁：全体家庭都确认「采购已登记完成」才给转账建议。
+  // 未确认时仍然展示总花费与每家结算表，只隐藏建议，方便先核对账目。
+  const cf = purchaseConfirmState();
+  const suggestionHtml = cf.allConfirmed
+    ? transfers.length
+      ? transfers
+          .map((t) => `<div class="row"><div class="main"><span class="name">${esc(t.from)}</span> 应付给 <span class="name">${esc(t.to)}</span></div><span class="amt">${money(t.amount)}</span></div>`)
+          .join("")
+      : '<div class="empty">无需转账，账目已平</div>'
+    : `<div class="confirm-gate">
+        <div class="gate-title">结算建议暂不可用</div>
+        <div class="gate-desc">还差 ${cf.pending.length} 家未确认登记完成：${
+          cf.pending.length ? cf.pending.map((f) => esc(f.name)).join("、") : "项目还没有家庭"
+        }</div>
+        <div class="gate-hint">请各家到「采购记录」页点「我家采购已登记完成」，全体确认后这里会给出转账建议。</div>
+      </div>`;
   const bonus = Number(s.bonus) || 0;
   const bonusActive = !!s.bonus_active;
   // 只要项目设置了任务奖金池（含尚未生效的情况），「每家结算」就补一列「任务奖金」（= 该家获得的奖金）。
@@ -3629,11 +3728,7 @@ function paintSettlement() {
     </div>
     <div class="section">
       <div class="section-head"><span class="title">结算建议</span></div>
-      ${transfers.length
-        ? transfers
-            .map((t) => `<div class="row"><div class="main"><span class="name">${esc(t.from)}</span> 应付给 <span class="name">${esc(t.to)}</span></div><span class="amt">${money(t.amount)}</span></div>`)
-            .join("")
-        : '<div class="empty">无需转账，账目已平</div>'}
+      ${suggestionHtml}
     </div>`;
 }
 
@@ -4061,6 +4156,8 @@ $("#content").addEventListener("click", async (e) => {
       await api("/purchases/" + id, { method: "PUT", body: { amount } });
       const delta = rec ? amount - (Number(rec.amount) || 0) : 0;
       if (rec) rec.amount = amount;
+      // 后端改金额时只重置改动家庭的确认，本地同步
+      if (rec) clearLocalPurchaseConfirmation(rec.family_id);
       // 概览的「总花费」走的是另一份缓存，先按差额补上，并标记该页签需重新取数，
       // 免得切回概览时还看到旧的总花费
       if (state.overview && state.overview.total_amount !== undefined) {
@@ -4103,6 +4200,40 @@ $("#content").addEventListener("click", async (e) => {
       setSuggestOpen(false);
       focusQuietly($("#pur-item")); // 焦点留在输入框方便接着填金额，但别把面板又打开
       return;
+    } else if (action === "toggle-purchase-confirm") {
+      // 只能确认 / 撤销「自家」：身份取 state.familyId，服务端还会再校验一次
+      if (isReadonly()) return;
+      if (!state.familyId) return toast("请先选择你所属的家庭");
+      const mine = Number(state.familyId);
+      const wasConfirmed = purchaseConfirmState().mineConfirmed;
+      const btnEl = btn;
+      // 不用 setBusy：它会把按钮换成 spinner +「处理中…」，宽度骤变会推着确认卡片
+      // 和下方采购明细一起抖。转圈改用按钮内常驻的 confirm-spinner 节点，只切 class，
+      // 文案与盒尺寸全程不变；禁用态由事件处理持有。
+      btnEl.disabled = true;
+      btnEl.setAttribute("aria-busy", "true");
+      btnEl.classList.add("is-loading");
+      try {
+        if (wasConfirmed) await api("/purchase-confirmations", { method: "DELETE" });
+        else await api("/purchase-confirmations", { method: "POST", body: {} });
+        // 原地同步缓存与确认区，不重建任何节点
+        const rest = (state.purchaseConfirmations || []).filter((c) => Number(c.family_id) !== mine);
+        state.purchaseConfirmations = wasConfirmed
+          ? rest
+          : rest.concat([{ family_id: mine, confirmed_at: new Date().toISOString().slice(0, 19).replace("T", " ") }]);
+        renderPurchaseConfirmPanel();
+        state.tabAt.settlement = 0; // 结算页切过去时重取门禁状态
+        toast(wasConfirmed ? "已撤销我家的登记完成确认" : "已确认我家采购登记完成");
+        return;
+      } finally {
+        // 若期间 DOM 被整页重画换过，按 data-action 重新找一次再恢复
+        const alive = document.querySelector('#pur-confirm-panel [data-action="toggle-purchase-confirm"]');
+        if (alive) {
+          alive.disabled = false;
+          alive.removeAttribute("aria-busy");
+          alive.classList.remove("is-loading");
+        }
+      }
     } else if (action === "add-purchase") {
       const itemName = $("#pur-item").value.trim();
       const amount = Number($("#pur-amount").value);
