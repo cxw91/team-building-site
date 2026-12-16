@@ -847,17 +847,39 @@ function cancelAdmin() {
   if (resolve) resolve(null);
 }
 
-async function withAdmin(reason, run, hint = "") {
+// 会话内记住的「项目管理员密码」：同一次页面会话里只输一次，之后需要管理员密码的
+// 操作直接复用，不再弹窗。只存内存变量（刷新 / 退出登录即失效），不写任何浏览器存储。
+// 注意和登录页「管理口令」的超级密码缓存 pcAdminPw 分开：后端是两套独立密码
+// （SUPER_PASSCODE vs passcodes.admin_passcode），混用会互相串、白白多输一次。
+let cachedAdminPw = "";
+
+// reason：操作描述；run(pw)：带密码执行的一步操作；hint：密码框提示文案；
+// remember：是否用 / 写会话缓存。口令管理传 false —— 它有自己的 pcAdminPw 超级密码缓存。
+async function withAdmin(reason, run, hint = "", remember = true) {
+  // 已经验证过：先拿记着的密码直接跑，省掉弹窗。
+  // 后台把密码改了会收到「密码不正确」，清掉缓存落到下面的弹窗重输；
+  // 其它错误照旧抛给调用方（密码本身没错，缓存先留着）。
+  if (remember && cachedAdminPw) {
+    try {
+      await run(cachedAdminPw);
+      return true;
+    } catch (e) {
+      if (/密码不正确/.test(e.message)) cachedAdminPw = "";
+      else throw e;
+    }
+  }
   let errText = "";
   for (;;) {
     const pw = await askAdmin(reason, errText, hint);
     if (pw == null) return false; // 用户取消了操作
     try {
       await run(pw);
+      if (remember) cachedAdminPw = pw;
       hideAdmin();
       return true;
     } catch (e) {
-      // 只是密码不对就停在弹窗里重试；其他错误（如未配置密码）直接抛给调用方
+      // 只是密码不对就停在弹窗里重试；其他错误（如未配置密码）直接抛给调用方。
+      // 非「密码不正确」说明这一步密码已通过校验（比如撞上重名这类业务错误），同样记住。
       if (/密码不正确/.test(e.message)) {
         errText = e.message;
         setBusy($("#adminOkBtn"), false);
@@ -865,6 +887,7 @@ async function withAdmin(reason, run, hint = "") {
         $("#adminCancelBtn").disabled = false;
         continue;
       }
+      if (remember) cachedAdminPw = pw;
       hideAdmin();
       throw e;
     }
@@ -923,6 +946,7 @@ async function doLogin() {
     const data = await res.json().catch(() => ({}));
     if (!data.ok) throw new Error(data.error || "口令不正确");
     state.token = data.token;
+    cachedAdminPw = ""; // 换口令登录：管理员密码是按口令隔离的，旧口令的缓存不能带过来
     localStorage.setItem("tb_token", data.token);
     $("#loginMsg").textContent = "";
     $("#passcode").value = "";
@@ -965,6 +989,7 @@ function logout() {
   state.purMenuId = null;
   resetTabCache();
   pcAdminPw = ""; // 退出后不再保留管理权限密码：登录页的口令管理需重新验证
+  cachedAdminPw = ""; // 项目管理员密码同样清空：下次登录只输一次重新校验
   pcRows = [];
   pcEditing = null;
   pcDeleting = null;
@@ -4723,10 +4748,12 @@ async function pcRun(reason, run) {
     }
   }
   let value;
+  // 这里校验的是全局超级密码，与项目管理员密码是两套；传 remember=false，
+  // 免得把超级密码写进项目缓存（或拿项目缓存当超级密码用）。记住交给上面的 pcAdminPw。
   const done = await withAdmin(reason, async (pw) => {
     value = await run(pw);
     pcAdminPw = pw;
-  }, "超级密码");
+  }, "超级密码", false);
   return done ? { ok: true, value } : { ok: false };
 }
 

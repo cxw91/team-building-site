@@ -2823,6 +2823,9 @@ html[data-theme="dark"] .pill.static {
 
 /* ---------- 项目网格与项目卡 ---------- */
 .proj-grid {
+  /* FLIP 量卡片矩形时以网格为基准（offsetParent = 网格），
+     这样侧栏补间导致的网格自身位移不会被误算进卡片的 transform。 */
+  position: relative;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(296px, 1fr));
   gap: 16px;

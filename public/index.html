@@ -745,6 +745,99 @@
       }
       syncButtons();
     })();
+
+    /* 项目卡：消除侧栏宽窄补间时「列数切换」造成的宽度突变。
+       .proj-grid 用 repeat(auto-fill, minmax(296px, 1fr))，容器宽度跨过阈值时
+       列数会离散地从 N 变成 N±1，卡片宽度因此「啪」地跳一下（CSS 的 transition
+       对 fr / auto 轨道无效，加 transition: width 也补不了）。
+       这里用 FLIP：列数变化那一帧先量出各卡片相对网格的旧矩形，网格切到新列数后，
+       用 transform 把卡片拉回旧位置 / 旧尺寸，再按侧栏同一条缓动曲线把 transform
+       归零，肉眼看到的就是连续缩放 + 平移。
+       只在桌面（≥901px，侧栏动画生效区间）且列数真的变化时才跑；视图隐藏、
+       减少动画、卡片数量变化时只刷新基线，不做补间。不写盘、不留内联样式。 */
+    (function () {
+      var grid = document.getElementById("projList");
+      if (!grid || typeof ResizeObserver === "undefined" || !window.matchMedia) return;
+      var desk = window.matchMedia("(min-width: 901px)");
+      var reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+      /* 计算当前列数：getComputedStyle 返回解析后的像素轨道列表，
+         按空格切分即列数；display:none 时为 none，按 0 处理。 */
+      function columns() {
+        var v = getComputedStyle(grid).gridTemplateColumns;
+        return !v || v === "none" ? 0 : v.trim().split(/\s+/).length;
+      }
+      /* 相对网格的布局矩形：transform 不影响 offset*，所以 FLIP 进行中也能安全测量。 */
+      function boxes() {
+        var out = [], kids = grid.children;
+        for (var i = 0; i < kids.length; i++) {
+          var c = kids[i];
+          out.push({ el: c, x: c.offsetLeft, y: c.offsetTop, w: c.offsetWidth, h: c.offsetHeight });
+        }
+        return out;
+      }
+      /* 侧栏时长读自 --side-dur，避免两处硬编码走偏。 */
+      function seconds() {
+        var v = getComputedStyle(document.documentElement).getPropertyValue("--side-dur").trim();
+        var n = parseFloat(v);
+        if (!isFinite(n) || n <= 0) return 0.3;
+        return v.indexOf("ms") > -1 ? n / 1000 : n;
+      }
+
+      var lastCols = 0, lastBoxes = [], timer = 0;
+
+      function flip(before, after) {
+        clearTimeout(timer);
+        var d = seconds(), changed = [];
+        for (var i = 0; i < after.length; i++) {
+          var a = before[i], b = after[i];
+          if (!a || !b || a.el !== b.el) continue;
+          var dx = a.x - b.x, dy = a.y - b.y;
+          var sx = b.w ? a.w / b.w : 1, sy = b.h ? a.h / b.h : 1;
+          /* 新旧几乎一样就不动，省掉无意义的合成层。 */
+          if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 &&
+              Math.abs(sx - 1) < 0.005 && Math.abs(sy - 1) < 0.005) continue;
+          b.el.style.transition = "none";
+          b.el.style.transformOrigin = "top left";
+          b.el.style.transform =
+            "translate(" + dx + "px," + dy + "px) scale(" + sx + "," + sy + ")";
+          changed.push(b.el);
+        }
+        if (!changed.length) return;
+        void grid.offsetWidth; /* 一次性提交所有起点，避免逐张读取触发强制重排 */
+        var t = "transform " + d + "s var(--side-ease), box-shadow 0.26s var(--ease)";
+        for (var j = 0; j < changed.length; j++) {
+          changed[j].style.transition = t;
+          changed[j].style.transform = "";
+        }
+        /* 动画结束后清掉内联样式，恢复 CSS 里的常态（含 hover 流光）。 */
+        timer = setTimeout(function () {
+          for (var k = 0; k < changed.length; k++) {
+            changed[k].style.transition = "";
+            changed[k].style.transform = "";
+            changed[k].style.transformOrigin = "";
+          }
+        }, Math.ceil((d + 0.06) * 1000));
+      }
+
+      var ro = new ResizeObserver(function () {
+        var c = columns(), b = boxes();
+        var idle = !desk.matches || reduce.matches || !grid.offsetParent;
+        if (idle || !lastCols || !c || b.length !== lastBoxes.length) {
+          /* 隐藏 / 非桌面 / 卡片列表变动：只重建基线，不补间。
+             隐藏时把 lastCols 置 0，下次显示的第一帧不会拿旧矩形去 FLIP。 */
+          lastCols = idle ? 0 : c;
+          lastBoxes = b;
+          return;
+        }
+        if (c !== lastCols) flip(lastBoxes, b);
+        lastCols = c;
+        lastBoxes = b;
+      });
+      ro.observe(grid);
+      lastCols = columns();
+      lastBoxes = boxes();
+    })();
   </script>
 </body>
 </html>
