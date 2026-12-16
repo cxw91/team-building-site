@@ -751,8 +751,9 @@
        列数会离散地从 N 变成 N±1，卡片宽度因此「啪」地跳一下（CSS 的 transition
        对 fr / auto 轨道无效，加 transition: width 也补不了）。
        这里用 FLIP：列数变化那一帧先量出各卡片相对网格的旧矩形，网格切到新列数后，
-       用 transform 把卡片拉回旧位置 / 旧尺寸，再按侧栏同一条缓动曲线把 transform
-       归零，肉眼看到的就是连续缩放 + 平移。
+       用 transform 把外层拉回旧位置 / 旧尺寸，再按侧栏同一条缓动曲线把 transform 归零。
+       关键：外层缩放会把文字一起拉伸，所以同时给每个直接子元素做同步的反向 scale
+       （含 padding/border 补偿），文字在整段补间里保持原字号，只随卡片平移。
        只在桌面（≥901px，侧栏动画生效区间）且列数真的变化时才跑；视图隐藏、
        减少动画、卡片数量变化时只刷新基线，不做补间。不写盘、不留内联样式。 */
     (function () {
@@ -797,25 +798,57 @@
           /* 新旧几乎一样就不动，省掉无意义的合成层。 */
           if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 &&
               Math.abs(sx - 1) < 0.005 && Math.abs(sy - 1) < 0.005) continue;
-          b.el.style.transition = "none";
-          b.el.style.transformOrigin = "top left";
-          b.el.style.transform =
+          var el = b.el;
+          /* 外层：位置 + 缩放，把切到新列数的卡片视觉上拉回旧布局，再平滑归位。
+             单纯 scale 会把里面的文字一起拉伸（收起约 +33%、展开约 -24%），
+             所以给每个直接子元素做一次同步的「反向 scale」，让文字保持原字号、
+             只随卡片平移。反向变换的 origin 同为左上，再按 padding + border
+             补偿内容盒子被外层放大的位移，文字在整段补间里位置 / 大小都稳。 */
+          el.style.transition = "none";
+          el.style.transformOrigin = "top left";
+          el.style.transform =
             "translate(" + dx + "px," + dy + "px) scale(" + sx + "," + sy + ")";
-          changed.push(b.el);
+          var cs = getComputedStyle(el);
+          var padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.borderLeftWidth) || 0);
+          var padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.borderTopWidth) || 0);
+          var tx = padX * (1 / sx - 1), ty = padY * (1 / sy - 1);
+          var kids = el.children, inner = [];
+          for (var k = 0; k < kids.length; k++) {
+            var kid = kids[k];
+            kid.style.transition = "none";
+            kid.style.transformOrigin = "top left";
+            kid.style.transform =
+              "translate(" + tx + "px," + ty + "px) scale(" + (1 / sx) + "," + (1 / sy) + ")";
+            inner.push(kid);
+          }
+          changed.push({ el: el, inner: inner });
         }
         if (!changed.length) return;
         void grid.offsetWidth; /* 一次性提交所有起点，避免逐张读取触发强制重排 */
         var t = "transform " + d + "s var(--side-ease), box-shadow 0.26s var(--ease)";
+        var ti = "transform " + d + "s var(--side-ease)";
         for (var j = 0; j < changed.length; j++) {
-          changed[j].style.transition = t;
-          changed[j].style.transform = "";
+          changed[j].el.style.transition = t;
+          changed[j].el.style.transform = "none";
+          var ins = changed[j].inner;
+          for (var m = 0; m < ins.length; m++) {
+            ins[m].style.transition = ti;
+            ins[m].style.transform = "none";
+          }
         }
         /* 动画结束后清掉内联样式，恢复 CSS 里的常态（含 hover 流光）。 */
         timer = setTimeout(function () {
-          for (var k = 0; k < changed.length; k++) {
-            changed[k].style.transition = "";
-            changed[k].style.transform = "";
-            changed[k].style.transformOrigin = "";
+          for (var n = 0; n < changed.length; n++) {
+            var outer = changed[n].el;
+            outer.style.transition = "";
+            outer.style.transform = "";
+            outer.style.transformOrigin = "";
+            var rest = changed[n].inner;
+            for (var p = 0; p < rest.length; p++) {
+              rest[p].style.transition = "";
+              rest[p].style.transform = "";
+              rest[p].style.transformOrigin = "";
+            }
           }
         }, Math.ceil((d + 0.06) * 1000));
       }
